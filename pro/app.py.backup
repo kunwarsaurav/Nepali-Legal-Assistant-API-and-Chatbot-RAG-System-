@@ -1,0 +1,574 @@
+# import streamlit as st
+# import os
+# import faiss
+# import pickle
+# import numpy as np
+# import plotly.graph_objects as go
+# from sentence_transformers import SentenceTransformer
+# from sklearn.metrics.pairwise import cosine_similarity
+# from openai import OpenAI
+
+# # ================= CONFIG =================
+# st.set_page_config(page_title="Nepali Legal AI", layout="wide", page_icon="🇳🇵")
+
+# # Custom CSS for clean look
+# st.markdown("""
+# <style>
+#     .block-container {padding-top: 1rem;}
+#     .stChatMessage {font-family: 'sans-serif';}
+#     .source-box {
+#         background-color: #f8f9fa;
+#         border-left: 4px solid #007bff;
+#         padding: 10px;
+#         margin-bottom: 10px;
+#         border-radius: 4px;
+#     }
+# </style>
+# """, unsafe_allow_html=True)
+
+# MODEL_NAME = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
+# BASE_OUTPUT = "output"  # Ensure this matches your folder structure
+
+# # ================= CACHED RESOURCES =================
+# # We cache these so they don't reload on every user interaction
+# @st.cache_resource
+# def load_embedder():
+#     return SentenceTransformer(MODEL_NAME)
+
+# @st.cache_resource
+# def get_ollama_client():
+#     return OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
+
+# @st.cache_resource
+# def load_dataset_cached(dataset_name):
+#     """Cached version of your load_dataset function"""
+#     base = os.path.join(BASE_OUTPUT, dataset_name)
+#     index_path = os.path.join(base, "faiss.index")
+#     meta_path = os.path.join(base, "metadata.pkl")
+#     tfidf_path = os.path.join(base, "tfidf.pkl")
+
+#     if not os.path.exists(index_path):
+#         return None, None, None, None
+
+#     index = faiss.read_index(index_path)
+    
+#     with open(meta_path, "rb") as f:
+#         chunks = pickle.load(f)
+    
+#     tfidf, tfidf_matrix = None, None
+#     if os.path.exists(tfidf_path):
+#         with open(tfidf_path, "rb") as f:
+#             tfidf, tfidf_matrix = pickle.load(f)
+            
+#     return index, chunks, tfidf, tfidf_matrix
+
+# # Initialize globals
+# embedder = load_embedder()
+# client = get_ollama_client()
+
+# # ================= HELPER FUNCTIONS (From your code) =================
+# def normalize_question(question: str) -> str:
+#     replacements = {
+#         "बनाउने": "प्राप्त", "बनाउँदा": "प्राप्त गर्दा", "कागज": "कागजात",
+#         "कसरी": "प्रक्रिया", "पाइन्छ": "प्रदान गरिनेछ", "के हुन्छ": "व्यवस्था",
+#         "नखुलेको": "अज्ञात", "नागरिकता बनाउन": "नागरिकता प्राप्त गर्न",
+#         "कति जरिवाना": "जरिवाना रकम", "सजाय के हुन्छ": "सजायको व्यवस्था",
+#         "बाबु नखुलेको": "बुबा अज्ञात",
+#     }
+#     normalized = question
+#     for old, new in replacements.items():
+#         normalized = normalized.replace(old, new)
+#     return normalized
+
+# def retrieve_hybrid_logic(question, index, chunks, tfidf, tfidf_matrix, k=6):
+#     normalized_q = normalize_question(question)
+    
+#     # 1. Semantic
+#     q_emb = embedder.encode([normalized_q]).astype("float32")
+#     faiss.normalize_L2(q_emb)
+#     sem_scores, sem_ids = index.search(q_emb, k*2)
+    
+#     combined = {}
+    
+#     # Add semantic (70% weight)
+#     for i, idx in enumerate(sem_ids[0]):
+#         if idx < len(chunks):
+#             combined[idx] = 0.7 * float(sem_scores[0][i])
+    
+#     # 2. Keyword (if available)
+#     if tfidf is not None:
+#         q_tfidf = tfidf.transform([normalized_q])
+#         kw_scores = cosine_similarity(q_tfidf, tfidf_matrix)[0]
+#         kw_ids = np.argsort(kw_scores)[::-1][:k*2]
+#         for idx in kw_ids:
+#             if idx < len(chunks):
+#                 combined[idx] = combined.get(idx, 0) + 0.3 * float(kw_scores[idx])
+
+#     # Sort
+#     sorted_ids = sorted(combined.items(), key=lambda x: x[1], reverse=True)
+#     seen_sections = set()
+#     results = []
+#     result_scores = []
+    
+#     for idx, score in sorted_ids:
+#         section_no = chunks[idx]['metadata']['section_no']
+#         if section_no not in seen_sections and len(results) < k:
+#             results.append(chunks[idx])
+#             result_scores.append(score)
+#             seen_sections.add(section_no)
+            
+#     confidence = result_scores[0] if result_scores else 0.0
+#     return results, confidence, result_scores
+
+# def build_prompt(question, contexts):
+#     context_text = ""
+#     for c in contexts:
+#         context_text += f"दफा {c['metadata']['section_no']}:\n{c['text']}\n\n"
+    
+#     return f"""तपाईं नेपालको कानूनी सहायक हुनुहुन्छ। तलको सन्दर्भ प्रयोग गरी नेपालीमा उत्तर दिनुहोस्।
+    
+# सन्दर्भ:
+# {context_text}
+
+# प्रश्न: {question}
+# उत्तर (दफा नम्बर सहित):"""
+
+# # ================= UI VISUALIZATION =================
+# def plot_confidence_charts(all_scores):
+#     """Draws the Histogram and Pie chart based on retrieval history"""
+#     if not all_scores:
+#         return
+    
+#     # Prepare data
+#     scores = [s for s in all_scores if s > 0]
+#     avg_score = sum(scores)/len(scores) if scores else 0
+    
+#     high = len([s for s in scores if s >= 0.7])
+#     med = len([s for s in scores if 0.5 <= s < 0.7])
+#     low = len([s for s in scores if s < 0.5])
+    
+#     col1, col2 = st.columns(2)
+    
+#     # 1. Histogram
+#     with col1:
+#         fig_hist = go.Figure()
+#         fig_hist.add_trace(go.Histogram(
+#             x=scores, xbins=dict(start=0.0, end=1.0, size=0.05),
+#             marker_color='#a8dceb', marker_line_color='black', marker_line_width=1
+#         ))
+#         fig_hist.add_vline(x=avg_score, line_dash="dash", line_color="red", annotation_text=f"Mean: {avg_score:.2f}")
+#         fig_hist.update_layout(
+#             title="Retrieval Confidence Distribution",
+#             xaxis_title="Score", yaxis_title="Count",
+#             height=300, margin=dict(l=20, r=20, t=40, b=20)
+#         )
+#         st.plotly_chart(fig_hist, use_container_width=True)
+
+#     # 2. Pie Chart
+#     with col2:
+#         labels = ['High (≥0.7)', 'Medium (0.5-0.7)', 'Low (<0.5)']
+#         values = [high, med, low]
+#         colors = ['#2ecc71', '#f39c12', '#e74c3c']
+        
+#         fig_pie = go.Figure(data=[go.Pie(labels=labels, values=values, marker=dict(colors=colors))])
+#         fig_pie.update_layout(
+#             title="Confidence Levels",
+#             height=300, margin=dict(l=20, r=20, t=40, b=20)
+#         )
+#         st.plotly_chart(fig_pie, use_container_width=True)
+
+# # ================= MAIN APP LOGIC =================
+# def main():
+#     # --- Sidebar ---
+#     with st.sidebar:
+#         st.title("⚙️ Settings")
+        
+#         # Dataset Selection
+#         dataset_options = {"Citizenship (नागरिकता)": "citizenship", "Traffic (यातायात)": "traffic"}
+#         selected_label = st.selectbox("Select Dataset", list(dataset_options.keys()))
+#         dataset_key = dataset_options[selected_label]
+        
+#         st.divider()
+#         st.write("📊 **System Stats**")
+        
+#         # Load Dataset
+#         index, chunks, tfidf, tfidf_matrix = load_dataset_cached(dataset_key)
+        
+#         if index is None:
+#             st.error(f"Dataset '{dataset_key}' not found in {BASE_OUTPUT}!")
+#             return
+        
+#         st.success(f"Loaded {len(chunks)} Documents")
+#         st.info(f"Search Type: {'Hybrid' if tfidf else 'Semantic Only'}")
+        
+#         if st.button("Clear Chat History"):
+#             st.session_state.messages = []
+#             st.session_state.scores_history = []
+#             st.rerun()
+
+#     # --- Session State Initialization ---
+#     if "messages" not in st.session_state:
+#         st.session_state.messages = []
+#     if "scores_history" not in st.session_state:
+#         st.session_state.scores_history = []
+
+#     # --- Header ---
+#     st.title("🇳🇵 नेपाली कानूनी RAG सहायक")
+#     st.caption("Local LLaMA + Hybrid Search (FAISS & TF-IDF)")
+
+#     # --- Chat Interface ---
+#     for message in st.session_state.messages:
+#         with st.chat_message(message["role"]):
+#             st.markdown(message["content"])
+#             # If it's an assistant message, show sources if available
+#             if message.get("sources"):
+#                 with st.expander("📚 स्रोतहरू हेर्नुहोस् (View Sources)"):
+#                     for src in message["sources"]:
+#                         st.markdown(f"""
+#                         <div class="source-box">
+#                             <b>दफा {src['section']}</b> (Score: {src['score']:.2f})<br>
+#                             <small>{src['text'][:200]}...</small>
+#                         </div>
+#                         """, unsafe_allow_html=True)
+
+#     # --- User Input ---
+#     if prompt := st.chat_input("यहाँ प्रश्न सोध्नुहोस्... (जस्तै: नागरिकता कसरी पाइन्छ?)"):
+#         # Add user message
+#         st.session_state.messages.append({"role": "user", "content": prompt})
+#         with st.chat_message("user"):
+#             st.markdown(prompt)
+
+#         # Generate Response
+#         with st.chat_message("assistant"):
+#             with st.spinner("कानूनी दस्तावेजहरू खोज्दै..."):
+#                 # 1. Retrieval
+#                 results, confidence, scores = retrieve_hybrid_logic(
+#                     prompt, index, chunks, tfidf, tfidf_matrix
+#                 )
+                
+#                 # Update history for charts
+#                 if scores:
+#                     st.session_state.scores_history.extend(scores)
+
+#                 if not results:
+#                     response_text = "कुनै सान्दर्भिक जानकारी फेला परेन।"
+#                     sources_data = []
+#                 else:
+#                     # 2. Generation
+#                     full_prompt = build_prompt(prompt, results)
+                    
+#                     try:
+#                         llm_response = client.chat.completions.create(
+#                             model="llama3", # Ensure you have pulled this model
+#                             messages=[
+#                                 {"role": "system", "content": "You are a helpful Nepali legal assistant. Always answer in Nepali using Devanagari script. Do not use English."},
+#                                 {"role": "user", "content": full_prompt}
+#                             ],
+#                             temperature=0.1
+#                         )
+#                         response_text = llm_response.choices[0].message.content
+                        
+#                         # Prepare sources for UI
+#                         sources_data = [
+#                             {"section": r['metadata']['section_no'], "text": r['text'], "score": s}
+#                             for r, s in zip(results, scores)
+#                         ]
+#                     except Exception as e:
+#                         response_text = f"Error generating answer: {e}"
+#                         sources_data = []
+
+#             # Display Answer
+#             st.markdown(response_text)
+            
+#             # Display Sources Expander Immediately
+#             if sources_data:
+#                 with st.expander(f"📚 स्रोतहरू (Reliability: {confidence:.2f})"):
+#                     for src in sources_data:
+#                         st.markdown(f"**दफा {src['section']}** - {src['score']:.2f}")
+
+#             # Save to history
+#             st.session_state.messages.append({
+#                 "role": "assistant", 
+#                 "content": response_text,
+#                 "sources": sources_data
+#             })
+            
+#             # Force refresh to update charts below
+#             st.rerun()
+
+#     # --- Analytics Section (Below Chat) ---
+#     if st.session_state.scores_history:
+#         st.divider()
+#         st.subheader("📈 Retrieval Performance Analytics")
+#         plot_confidence_charts(st.session_state.scores_history)
+
+# if __name__ == "__main__":
+#     main()
+
+import streamlit as st
+import os
+import faiss
+import pickle
+import numpy as np
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
+from openai import OpenAI
+
+# ================= CONFIG =================
+st.set_page_config(page_title="Nepali Legal AI", layout="wide", page_icon="🇳🇵")
+
+# Custom CSS for clean look
+st.markdown("""
+<style>
+    .block-container {padding-top: 1rem;}
+    .stChatMessage {font-family: 'sans-serif';}
+    .source-box {
+        background-color: #f8f9fa;
+        border-left: 4px solid #007bff;
+        padding: 10px;
+        margin-bottom: 10px;
+        border-radius: 4px;
+    }
+</style>
+""", unsafe_allow_html=True)
+
+MODEL_NAME = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
+BASE_OUTPUT = "output"  # Ensure this matches your folder structure
+
+# ================= CACHED RESOURCES =================
+@st.cache_resource
+def load_embedder():
+    return SentenceTransformer(MODEL_NAME)
+
+@st.cache_resource
+def get_ollama_client():
+    return OpenAI(base_url="http://localhost:11434/v1", api_key="ollama")
+
+@st.cache_resource
+def load_dataset_cached(dataset_name):
+    """Cached version of your load_dataset function"""
+    base = os.path.join(BASE_OUTPUT, dataset_name)
+    index_path = os.path.join(base, "faiss.index")
+    meta_path = os.path.join(base, "metadata.pkl")
+    tfidf_path = os.path.join(base, "tfidf.pkl")
+
+    if not os.path.exists(index_path):
+        return None, None, None, None
+
+    index = faiss.read_index(index_path)
+    
+    with open(meta_path, "rb") as f:
+        chunks = pickle.load(f)
+    
+    tfidf, tfidf_matrix = None, None
+    if os.path.exists(tfidf_path):
+        with open(tfidf_path, "rb") as f:
+            tfidf, tfidf_matrix = pickle.load(f)
+            
+    return index, chunks, tfidf, tfidf_matrix
+
+# Initialize globals
+embedder = load_embedder()
+client = get_ollama_client()
+
+# ================= HELPER FUNCTIONS =================
+def normalize_question(question: str) -> str:
+    replacements = {
+        "बनाउने": "प्राप्त", "बनाउँदा": "प्राप्त गर्दा", "कागज": "कागजात",
+        "कसरी": "प्रक्रिया", "पाइन्छ": "प्रदान गरिनेछ", "के हुन्छ": "व्यवस्था",
+        "नखुलेको": "अज्ञात", "नागरिकता बनाउन": "नागरिकता प्राप्त गर्न",
+        "कति जरिवाना": "जरिवाना रकम", "सजाय के हुन्छ": "सजायको व्यवस्था",
+        "बाबु नखुलेको": "बुबा अज्ञात",
+    }
+    normalized = question
+    for old, new in replacements.items():
+        normalized = normalized.replace(old, new)
+    return normalized
+
+def retrieve_hybrid_logic(question, index, chunks, tfidf, tfidf_matrix, k=6):
+    normalized_q = normalize_question(question)
+    
+    # 1. Semantic
+    q_emb = embedder.encode([normalized_q]).astype("float32")
+    faiss.normalize_L2(q_emb)
+    sem_scores, sem_ids = index.search(q_emb, k*2)
+    
+    combined = {}
+    
+    # Add semantic (70% weight)
+    for i, idx in enumerate(sem_ids[0]):
+        if idx < len(chunks):
+            combined[idx] = 0.7 * float(sem_scores[0][i])
+    
+    # 2. Keyword (if available)
+    if tfidf is not None:
+        q_tfidf = tfidf.transform([normalized_q])
+        kw_scores = cosine_similarity(q_tfidf, tfidf_matrix)[0]
+        kw_ids = np.argsort(kw_scores)[::-1][:k*2]
+        for idx in kw_ids:
+            if idx < len(chunks):
+                combined[idx] = combined.get(idx, 0) + 0.3 * float(kw_scores[idx])
+
+    # Sort
+    sorted_ids = sorted(combined.items(), key=lambda x: x[1], reverse=True)
+    seen_sections = set()
+    results = []
+    result_scores = []
+    
+    for idx, score in sorted_ids:
+        section_no = chunks[idx]['metadata']['section_no']
+        if section_no not in seen_sections and len(results) < k:
+            results.append(chunks[idx])
+            result_scores.append(score)
+            seen_sections.add(section_no)
+            
+    confidence = result_scores[0] if result_scores else 0.0
+    return results, confidence, result_scores
+
+def build_prompt(question, contexts):
+    context_text = ""
+    for c in contexts:
+        context_text += f"दफा {c['metadata']['section_no']}:\n{c['text']}\n\n"
+    
+    return f"""तपाईं नेपालको कानूनी सहायक हुनुहुन्छ। तलको सन्दर्भ प्रयोग गरी नेपालीमा उत्तर दिनुहोस्।
+    
+सन्दर्भ:
+{context_text}
+
+प्रश्न: {question}
+उत्तर (दफा नम्बर सहित):"""
+
+# ================= MAIN APP LOGIC =================
+def main():
+    # --- Sidebar ---
+    with st.sidebar:
+        st.title("⚙️ Settings")
+        
+        # Dataset Selection
+        dataset_options = {"Citizenship (नागरिकता)": "citizenship", "Traffic (यातायात)": "traffic"}
+        selected_label = st.selectbox("Select Dataset", list(dataset_options.keys()))
+        dataset_key = dataset_options[selected_label]
+        
+        st.divider()
+        st.write("📊 **System Stats**")
+        
+        # Load Dataset
+        index, chunks, tfidf, tfidf_matrix = load_dataset_cached(dataset_key)
+        
+        if index is None:
+            st.error(f"Dataset '{dataset_key}' not found in {BASE_OUTPUT}!")
+            return
+        
+        st.success(f"Loaded {len(chunks)} Documents")
+        st.info(f"Search Type: {'Hybrid' if tfidf else 'Semantic Only'}")
+        
+        if st.button("Clear Chat History"):
+            st.session_state.messages = []
+            st.rerun()
+
+    # --- Session State Initialization ---
+    if "messages" not in st.session_state:
+        st.session_state.messages = []
+
+    # --- Header ---
+    st.title("🇳🇵 नेपाली कानूनी RAG सहायक")
+    st.caption("Local LLaMA + Hybrid Search")
+
+    # --- Chat Interface ---
+    for message in st.session_state.messages:
+        with st.chat_message(message["role"]):
+            # Display confidence badge if it exists in the message metadata
+            if message.get("confidence") is not None:
+                conf = message["confidence"]
+                if conf >= 0.7:
+                    st.markdown(f":green[**Confidence: {conf:.2f} (High)**]")
+                elif conf >= 0.5:
+                    st.markdown(f":orange[**Confidence: {conf:.2f} (Medium)**]")
+                else:
+                    st.markdown(f":red[**Confidence: {conf:.2f} (Low)**]")
+            
+            st.markdown(message["content"])
+            
+            # If it's an assistant message, show sources
+            if message.get("sources"):
+                with st.expander("📚 स्रोतहरू हेर्नुहोस् (View Sources)"):
+                    for src in message["sources"]:
+                        st.markdown(f"""
+                        <div class="source-box">
+                            <b>दफा {src['section']}</b> (Score: {src['score']:.2f})<br>
+                            <small>{src['text'][:200]}...</small>
+                        </div>
+                        """, unsafe_allow_html=True)
+
+    # --- User Input ---
+    if prompt := st.chat_input("यहाँ प्रश्न सोध्नुहोस्... (जस्तै: नागरिकता कसरी पाइन्छ?)"):
+        # Add user message
+        st.session_state.messages.append({"role": "user", "content": prompt})
+        with st.chat_message("user"):
+            st.markdown(prompt)
+
+        # Generate Response
+        with st.chat_message("assistant"):
+            with st.spinner("कानूनी दस्तावेजहरू खोज्दै..."):
+                # 1. Retrieval
+                results, confidence, scores = retrieve_hybrid_logic(
+                    prompt, index, chunks, tfidf, tfidf_matrix
+                )
+                
+                if not results:
+                    response_text = "कुनै सान्दर्भिक जानकारी फेला परेन।"
+                    sources_data = []
+                else:
+                    # 2. Generation
+                    full_prompt = build_prompt(prompt, results)
+                    
+                    try:
+                        llm_response = client.chat.completions.create(
+                            model="llama3", # Ensure you have pulled this model
+                            messages=[
+                                {"role": "system", "content": "You are a helpful Nepali legal assistant. Always answer in Nepali using Devanagari script. Do not use English."},
+                                {"role": "user", "content": full_prompt}
+                            ],
+                            temperature=0.1
+                        )
+                        response_text = llm_response.choices[0].message.content
+                        
+                        # Prepare sources for UI
+                        sources_data = [
+                            {"section": r['metadata']['section_no'], "text": r['text'], "score": s}
+                            for r, s in zip(results, scores)
+                        ]
+                    except Exception as e:
+                        response_text = f"Error generating answer: {e}"
+                        sources_data = []
+
+            # Display Confidence immediately
+            if confidence >= 0.7:
+                st.markdown(f":green[**Confidence: {confidence:.2f} (High)**]")
+            elif confidence >= 0.5:
+                st.markdown(f":orange[**Confidence: {confidence:.2f} (Medium)**]")
+            else:
+                st.markdown(f":red[**Confidence: {confidence:.2f} (Low)**]")
+
+            # Display Answer
+            st.markdown(response_text)
+            
+            # Display Sources
+            if sources_data:
+                with st.expander("📚 स्रोतहरू (Sources)"):
+                    for src in sources_data:
+                        st.markdown(f"**दफा {src['section']}** - Relevance: {src['score']:.2f}")
+
+            # Save to history
+            st.session_state.messages.append({
+                "role": "assistant", 
+                "content": response_text,
+                "sources": sources_data,
+                "confidence": confidence
+            })
+            
+            # Force refresh so the new message renders properly from history
+            st.rerun()
+
+if __name__ == "__main__":
+    main()

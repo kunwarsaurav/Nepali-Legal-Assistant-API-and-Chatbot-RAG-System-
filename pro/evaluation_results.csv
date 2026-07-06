@@ -1,0 +1,4 @@
+question,expected_section,retrieved_sections,hit
+बाबु नखुलेको अवस्थामा नागरिकता पाइन्छ?,3(5),ERROR,ERROR
+विदेशी महिलाले नेपाली नागरिकता पाउन सक्छिन्?,7(1),ERROR,ERROR
+नागरिकता रद्द कहिले हुन्छ?,10,ERROR,ERROR

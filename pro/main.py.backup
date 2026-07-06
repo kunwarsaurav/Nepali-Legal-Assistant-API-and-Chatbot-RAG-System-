@@ -1,0 +1,322 @@
+import os
+import faiss
+import pickle
+import numpy as np
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from sentence_transformers import SentenceTransformer
+from sklearn.metrics.pairwise import cosine_similarity
+from openai import OpenAI
+import asyncio
+from functools import lru_cache
+from typing import List, Dict, Tuple
+import time
+
+# ================= CONFIGURATION =================
+app = FastAPI(title="Nepali Legal API - Optimized")
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+MODEL_NAME = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
+BASE_OUTPUT = "output"
+
+# ================= GLOBAL CACHE =================
+class ResourceCache:
+    """Singleton cache for models and datasets"""
+    _instance = None
+    
+    def __new__(cls):
+        if cls._instance is None:
+            cls._instance = super().__new__(cls)
+            cls._instance.embedder = None
+            cls._instance.client = None
+            cls._instance.datasets = {}  # Cache loaded datasets
+        return cls._instance
+    
+    def get_embedder(self):
+        if self.embedder is None:
+            print("⏳ Loading Embedding Model (one-time)...")
+            self.embedder = SentenceTransformer(MODEL_NAME)
+            # Move to GPU if available
+            if faiss.get_num_gpus() > 0:
+                print("✅ Using GPU for embeddings")
+        return self.embedder
+    
+    def get_client(self):
+        if self.client is None:
+            print("⏳ Connecting to Ollama (one-time)...")
+            self.client = OpenAI(
+                base_url="http://localhost:11434/v1", 
+                api_key="ollama",
+                timeout=30.0,  # Add timeout
+                max_retries=2   # Limit retries
+            )
+        return self.client
+    
+    def get_dataset(self, dataset_name: str):
+        """Cache datasets in memory"""
+        if dataset_name not in self.datasets:
+            print(f"⏳ Loading {dataset_name} dataset (one-time)...")
+            self.datasets[dataset_name] = load_dataset_from_disk(dataset_name)
+        return self.datasets[dataset_name]
+
+# Initialize global cache
+cache = ResourceCache()
+
+# ================= DATA MODELS =================
+class QueryRequest(BaseModel):
+    question: str
+    domain: str = "citizenship"
+    stream: bool = False  # Enable streaming responses
+
+# ================= OPTIMIZED LOADING =================
+def load_dataset_from_disk(dataset_name: str) -> Tuple:
+    """Load dataset from disk (called once per dataset)"""
+    base = os.path.join(BASE_OUTPUT, dataset_name)
+    index_path = os.path.join(base, "faiss.index")
+    meta_path = os.path.join(base, "metadata.pkl")
+    tfidf_path = os.path.join(base, "tfidf.pkl")
+
+    if not os.path.exists(index_path):
+        raise FileNotFoundError(f"Dataset {dataset_name} not found.")
+
+    # Load FAISS index
+    index = faiss.read_index(index_path)
+    
+    # Enable GPU if available
+    if faiss.get_num_gpus() > 0:
+        print(f"✅ Moving FAISS index to GPU for {dataset_name}")
+        res = faiss.StandardGpuResources()
+        index = faiss.index_cpu_to_gpu(res, 0, index)
+    
+    # Load metadata
+    with open(meta_path, "rb") as f:
+        chunks = pickle.load(f)
+    
+    # Load TF-IDF if available
+    tfidf, tfidf_matrix = None, None
+    if os.path.exists(tfidf_path):
+        with open(tfidf_path, "rb") as f:
+            tfidf, tfidf_matrix = pickle.load(f)
+            
+    return index, chunks, tfidf, tfidf_matrix
+
+# ================= QUESTION NORMALIZATION WITH CACHING =================
+@lru_cache(maxsize=1000)
+def normalize_question(question: str) -> str:
+    """Cached normalization to avoid repeated processing"""
+    replacements = {
+        "बनाउने": "प्राप्त", "कागज": "कागजात", "कसरी": "प्रक्रिया",
+        "पाइन्छ": "प्रदान गरिनेछ", "के हुन्छ": "व्यवस्था"
+    }
+    for old, new in replacements.items():
+        question = question.replace(old, new)
+    return question
+
+# ================= OPTIMIZED RETRIEVAL =================
+async def retrieve_async(question: str, domain: str) -> Tuple[List[Dict], float]:
+    """Async retrieval with optimizations"""
+    
+    # Get cached resources
+    index, chunks, tfidf, tfidf_matrix = cache.get_dataset(domain)
+    embedder = cache.get_embedder()
+    
+    normalized_q = normalize_question(question)
+    
+    # Run embedding in thread pool to avoid blocking
+    loop = asyncio.get_event_loop()
+    q_emb = await loop.run_in_executor(
+        None, 
+        lambda: embedder.encode([normalized_q]).astype("float32")
+    )
+    
+    faiss.normalize_L2(q_emb)
+    
+    # FAISS search (fast even on CPU)
+    sem_scores, sem_ids = index.search(q_emb, 5)  # Reduced from 10 to 5
+    
+    combined = {}
+    
+    # Semantic scores (70% weight)
+    for i, idx in enumerate(sem_ids[0]):
+        if idx < len(chunks):
+            combined[idx] = 0.7 * float(sem_scores[0][i])
+    
+    # Keyword search (30% weight) - only if TF-IDF available
+    if tfidf and tfidf_matrix is not None:
+        q_tfidf = tfidf.transform([normalized_q])
+        kw_scores = cosine_similarity(q_tfidf, tfidf_matrix)[0]
+        kw_ids = np.argsort(kw_scores)[::-1][:5]  # Reduced from 10 to 5
+        
+        for idx in kw_ids:
+            if idx < len(chunks):
+                combined[idx] = combined.get(idx, 0) + 0.3 * float(kw_scores[idx])
+
+    # Sort and get top 3 unique sections (reduced from 5)
+    sorted_ids = sorted(combined.items(), key=lambda x: x[1], reverse=True)
+    seen_sections = set()
+    results = []
+    
+    for idx, score in sorted_ids:
+        section_no = chunks[idx]['metadata']['section_no']
+        if section_no not in seen_sections and len(results) < 3:  # Only top 3
+            results.append({
+                "text": chunks[idx]['text'][:500],  # Truncate long texts
+                "section": section_no,
+                "score": score
+            })
+            seen_sections.add(section_no)
+            
+    confidence = results[0]['score'] if results else 0.0
+    return results, confidence
+
+# ================= STREAMING RESPONSE =================
+async def generate_streaming(prompt: str):
+    """Stream LLM responses chunk by chunk"""
+    client = cache.get_client()
+    
+    try:
+        response = client.chat.completions.create(
+            model="llama3",
+            messages=[
+                {"role": "system", "content": "Always answer in Nepali. Use Devanagari script."},
+                {"role": "user", "content": prompt}
+            ],
+            temperature=0.1,
+            max_tokens=300,  # Reduced from default
+            stream=True  # Enable streaming
+        )
+        
+        for chunk in response:
+            if chunk.choices[0].delta.content:
+                yield chunk.choices[0].delta.content
+                
+    except Exception as e:
+        yield f"त्रुटि: {str(e)}"
+
+# ================= API ENDPOINTS =================
+@app.on_event("startup")
+async def startup_event():
+    """Preload resources on startup"""
+    print("🚀 Starting Optimized Nepali Legal API...")
+    
+    # Preload embedding model
+    cache.get_embedder()
+    
+    # Preload Ollama client
+    cache.get_client()
+    
+    # Preload citizenship dataset (most common)
+    try:
+        cache.get_dataset("citizenship")
+        print("✅ Citizenship dataset preloaded")
+    except Exception as e:
+        print(f"⚠️ Could not preload citizenship dataset: {e}")
+    
+    print("✅ System Ready! Responses will be fast now.")
+
+@app.post("/ask")
+async def ask_question(request: QueryRequest):
+    """Optimized question answering endpoint"""
+    start_time = time.time()
+    
+    try:
+        # 1. Fast retrieval (async)
+        contexts, confidence = await retrieve_async(request.question, request.domain)
+        
+        if not contexts:
+            return {
+                "answer": "माफ गर्नुहोला, सम्बन्धित जानकारी फेला परेन।",
+                "confidence": 0,
+                "citations": [],
+                "response_time": round(time.time() - start_time, 2)
+            }
+
+        # 2. Build compact prompt (smaller context = faster response)
+        context_text = "\n".join([
+            f"दफा {c['section']}: {c['text']}" for c in contexts
+        ])
+        
+        prompt = f"""तपाईं नेपालको कानूनी सहायक हुनुहुन्छ। संक्षिप्त उत्तर दिनुहोस्।
+
+सन्दर्भ:
+{context_text}
+
+प्रश्न: {request.question}
+उत्तर (दफा नम्बर सहित):"""
+
+        # 3. Generate answer
+        if request.stream:
+            # Return streaming response
+            return StreamingResponse(
+                generate_streaming(prompt),
+                media_type="text/plain"
+            )
+        else:
+            # Regular response (cached client)
+            client = cache.get_client()
+            response = client.chat.completions.create(
+                model="llama3",
+                messages=[
+                    {"role": "system", "content": "Always answer in Nepali. Use Devanagari script."},
+                    {"role": "user", "content": prompt}
+                ],
+                temperature=0.1,
+                max_tokens=300  # Limit response length
+            )
+            
+            answer_text = response.choices[0].message.content
+            citations_list = [f"दफा {c['section']}" for c in contexts]
+            
+            response_time = round(time.time() - start_time, 2)
+            
+            return {
+                "answer": answer_text,
+                "confidence": confidence,
+                "citations": citations_list,
+                "response_time": response_time  # Track performance
+            }
+
+    except Exception as e:
+        print(f"Error: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/health")
+async def health_check():
+    """Check if system is ready"""
+    return {
+        "status": "healthy",
+        "embedder_loaded": cache.embedder is not None,
+        "ollama_connected": cache.client is not None,
+        "datasets_loaded": list(cache.datasets.keys())
+    }
+
+@app.get("/", response_class=HTMLResponse)
+async def read_root():
+    """Serve HTML frontend"""
+    try:
+        with open("index.html", "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return "<h1>Welcome to Nepali Legal API</h1><p>Frontend not found. Use /ask endpoint.</p>"
+
+# ================= RUN SERVER =================
+if __name__ == "__main__":
+    import uvicorn
+    
+    # Optimized uvicorn settings
+    uvicorn.run(
+        app, 
+        host="0.0.0.0", 
+        port=8000,
+        workers=1,  # Single worker to share cache
+        log_level="info",
+        access_log=False  # Disable access logs for speed
+    )
