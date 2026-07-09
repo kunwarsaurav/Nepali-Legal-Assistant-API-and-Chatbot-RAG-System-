@@ -13,6 +13,7 @@ Also saves TF-IDF matrix for hybrid retrieval in step5_rag_generate.py
 """
 
 import os
+# pyrefly: ignore [missing-import]
 import faiss
 import pickle
 import numpy as np
